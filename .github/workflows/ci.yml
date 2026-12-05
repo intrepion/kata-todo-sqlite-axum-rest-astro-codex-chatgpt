@@ -36,3 +36,21 @@ jobs:
           node-version: '24'
       - run: npm ci
       - run: npm run build
+      - name: Report authored Daymark coverage
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTUP_HOME="$RUNNER_TEMP/daymark-rustup"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/daymark-target"
+          toolchain=nightly-2026-12-04
+          rustup toolchain install "$toolchain" --profile minimal --component llvm-tools
+          rustbin=$(rustc +"$toolchain" --print sysroot)
+          host=$(rustc +"$toolchain" -vV | sed -n 's/^host: //p')
+          LLVM_PROFILE_FILE="$RUNNER_TEMP/daymark-build-%p.profraw" RUSTFLAGS="-C instrument-coverage -Z coverage-options=branch" \
+            cargo +"$toolchain" build --manifest-path server/Cargo.toml --locked
+          npm --prefix .github/coverage ci --ignore-scripts --no-audit --no-fund
+          node .github/coverage/node_modules/playwright/cli.js install --with-deps --only-shell chromium
+          bash .github/coverage/local-run.sh "$CARGO_TARGET_DIR/debug/todo-list-server" "$rustbin/lib/rustlib/$host/bin"
