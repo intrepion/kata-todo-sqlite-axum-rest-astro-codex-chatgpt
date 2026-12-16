@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import instrument from 'istanbul-lib-instrument';
@@ -21,9 +22,10 @@ const js = ts.transpileModule(counted, {
 const html = await (await fetch(origin)).text();
 const scriptTags = [...html.matchAll(/<script type="module" src="([^"]+)"/g)];
 assert.equal(scriptTags.length, 1, 'Expected exactly one built browser module');
-const browser = await chromium.launch(process.env.DAYMARK_CHROMIUM
-  ? { executablePath: process.env.DAYMARK_CHROMIUM }
-  : {});
+const browser = await chromium.launch({
+  ...(process.env.DAYMARK_CHROMIUM ? { executablePath: process.env.DAYMARK_CHROMIUM } : {}),
+  chromiumSandbox: process.env.GITHUB_ACTIONS !== 'true',
+});
 try {
   const page = await browser.newPage({ acceptDownloads: true });
   const errors = [];
@@ -98,6 +100,38 @@ try {
   await exact('#search-input').press('Escape');
   await show('Make tea');
 
+  // Hold an older search response until a newer one is visibly rendered.
+  const olderSearch = new URL('/api/tasks?q=two+lines', origin);
+  const isOlderSearch = url => url.pathname === olderSearch.pathname
+    && url.searchParams.get('q') === olderSearch.searchParams.get('q');
+  let releaseOlder;
+  let requestHeld;
+  const held = new Promise(resolve => { requestHeld = resolve; });
+  const release = new Promise(resolve => { releaseOlder = resolve; });
+  await page.route(isOlderSearch, async route => {
+    const response = await route.fetch();
+    requestHeld();
+    await release;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await exact('#search-input').fill('two lines');
+    await Promise.race([held, page.waitForTimeout(5000).then(() => { throw new Error('Earlier search was not sent'); })]);
+    await exact('#search-input').fill('Make tea');
+    await show('Make tea');
+    await hidden('h3:text-is("Read guide")');
+    const oldReply = page.waitForResponse(response => isOlderSearch(new URL(response.url())));
+    releaseOlder();
+    await (await oldReply).finished();
+    await page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await exact('#task-list h3').allTextContents(), ['Make tea']);
+  } finally {
+    releaseOlder();
+  }
+  await exact('#search-input').press('Escape');
+  await show('Read guide');
+
   await button('Mark Read guide complete').click();
   await exact('[data-view="completed"]').click();
   await show('Read guide');
@@ -133,6 +167,22 @@ try {
   assert.equal(file.suggestedFilename(), 'todo-list.json');
   const snapshot = JSON.parse(await readFile(await file.path(), 'utf8'));
   assert.deepEqual(snapshot.tasks.map(task => task.title), ['Make tea']);
+  await upload({
+    ...snapshot,
+    tasks: [
+      snapshot.tasks[0],
+      { ...snapshot.tasks[0], id: randomUUID(), title: 'Previously active', state: 'trashed',
+        state_before_trash: 'active', trashed_at: snapshot.exported_at },
+      { ...snapshot.tasks[0], id: randomUUID(), title: 'Previously completed', state: 'trashed',
+        state_before_trash: 'completed', completed_at: snapshot.exported_at, trashed_at: snapshot.exported_at },
+    ],
+  });
+  await exact('#import-dialog[open]').waitFor();
+  await show('Trash · from Active');
+  await show('Trash · from Completed');
+  await button('Close preview').click();
+  await hidden('#import-dialog');
+  assert.deepEqual((await (await api('/tasks')).json()).tasks.map(task => task.title), ['Make tea']);
   await exact('#history-button').click();
   await show('No recovery points yet. They are created before an import or restore.');
   await button('Close recovery history').click();
@@ -149,6 +199,11 @@ try {
   await hidden('#import-dialog');
   await upload({ ...snapshot, tasks: [] });
   await show('This export contains no tasks.');
+  await page.route('**/api/import-previews/*/apply', route =>
+    route.fulfill({ status: 503, body: 'temporarily unavailable' }), { times: 1 });
+  await exact('#apply-import').click();
+  await show('Request failed (503).');
+  assert.ok(await exact('#import-dialog').isVisible());
   await createOutsidePage('Changed in another tab');
   await exact('#apply-import').click();
   await exact('#import-warning').waitFor();
@@ -159,6 +214,12 @@ try {
 
   await exact('#history-button').click();
   await exact('.restore-version').waitFor();
+  await page.route('**/api/recovery-points/*/restore', route =>
+    route.fulfill({ status: 503, body: 'temporarily unavailable' }), { times: 1 });
+  dialog(true);
+  await exact('.restore-version').click();
+  await show('Request failed (503).');
+  assert.ok(await exact('#history-dialog').isVisible());
   await createOutsidePage('Another new task');
   dialog(false);
   await exact('.restore-version').click();
@@ -191,6 +252,52 @@ try {
   await exact('#history-button').click();
   await show('Request failed (503).');
   await button('Close recovery history').click();
+
+  // An empty list is itself a recoverable version, not missing history.
+  async function applyAndWaitForClose() {
+    const modal = exact('#import-dialog');
+    await modal.evaluate(dialog => {
+      dialog.dataset.testCloseFired = 'no';
+      dialog.addEventListener('close', () => { dialog.dataset.testCloseFired = 'yes'; }, { once: true });
+    });
+    const reply = page.waitForResponse(response => response.request().method() === 'POST'
+      && /\/api\/import-previews\/[^/]+\/apply$/.test(new URL(response.url()).pathname));
+    await exact('#apply-import').click();
+    const response = await reply;
+    assert.equal(response.status(), 200, await response.text());
+    await hidden('#import-dialog');
+    await exact('#import-dialog[data-test-close-fired="yes"]').waitFor({ state: 'attached' });
+  }
+  await upload({ ...snapshot, tasks: [] });
+  await show('This export contains no tasks.');
+  await applyAndWaitForClose();
+  await show('A little room to begin.');
+  await upload(snapshot);
+  await exact('#import-dialog[open]').waitFor();
+  await applyAndWaitForClose();
+  await show('Make tea');
+  await exact('#history-button').click();
+  await show('No tasks in this version.');
+  await button('Close recovery history').click();
+
+  await add('First disposable task');
+  await add('Second disposable task');
+  await button('Move First disposable task to trash').click();
+  await hidden('h3:text-is("First disposable task")');
+  await button('Move Second disposable task to trash').click();
+  await hidden('h3:text-is("Second disposable task")');
+  await exact('[data-view="trashed"]').click();
+  await show('Second disposable task');
+  const confirmPlural = page.waitForEvent('dialog');
+  const emptyTrashClick = button('Empty trash').click();
+  const plural = await confirmPlural;
+  assert.match(plural.message(), /delete 2 tasks/i);
+  await plural.dismiss();
+  await emptyTrashClick;
+  assert.equal(await exact('#task-list li').count(), 2);
+  dialog(true);
+  await button('Empty trash').click();
+  await show('Your trash is clear.');
   assert.deepEqual(errors, []);
 
   const raw = await page.evaluate(() => window.__coverage__);
